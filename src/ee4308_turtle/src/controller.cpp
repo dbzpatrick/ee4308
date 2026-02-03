@@ -1,7 +1,76 @@
 #include "ee4308_turtle/controller.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+
 namespace ee4308::turtle
 {
+    // helper functions
+    namespace
+    {
+        // ensure value fall within lo and hi
+        inline double clamp(double v, double lo, double hi)
+        {
+            return std::max(lo, std::min(v, hi));
+        }
+        // ensure value fall within -const to const
+        inline double clampAbs(double v, double max_abs)
+        {
+            return clamp(v, -max_abs, max_abs);
+        }
+        // find euclidean distance
+        inline double dist2D(const geometry_msgs::msg::Point &a,
+                             const geometry_msgs::msg::Point &b)
+        {
+            const double dx = a.x - b.x;
+            const double dy = a.y - b.y;
+            return std::sqrt(dx * dx + dy * dy);
+        }
+        // find point on path closest to robot
+        size_t findClosestIdx(
+            const nav_msgs::msg::Path &path,
+            const geometry_msgs::msg::PoseStamped &rbt_pose)
+        {
+            size_t best_i = 0;
+            double best_d = std::numeric_limits<double>::infinity();
+
+            for (size_t i = 0; i < path.poses.size(); ++i)
+            {
+                const double d = dist2D(path.poses[i].pose.position,
+                                        rbt_pose.pose.position);
+                if (d < best_d)
+                {
+                    best_d = d;
+                    best_i = i;
+                }
+            }
+            return best_i;
+        }
+        // from closest point find lookahead
+        geometry_msgs::msg::PoseStamped findLookaheadPointFromClosest(
+            const nav_msgs::msg::Path &path,
+            size_t closest_idx,
+            double lookahead_dist)
+        {
+            double acc = 0.0;
+
+            for (size_t i = closest_idx; i + 1 < path.poses.size(); ++i)
+            {
+                const auto &p0 = path.poses[i].pose.position;
+                const auto &p1 = path.poses[i + 1].pose.position;
+
+                const double seg = std::hypot(p1.x - p0.x, p1.y - p0.y);
+                acc += seg;
+
+                if (acc >= lookahead_dist)
+                    return path.poses[i + 1];
+            }
+            return path.poses.back();
+        }
+    }
+    
     void Controller::configure(
         const rclcpp_lifecycle::LifecycleNode::WeakPtr &parent,
         std::string name, const std::shared_ptr<tf2_ros::Buffer> tf,
@@ -52,14 +121,43 @@ namespace ee4308::turtle
         geometry_msgs::msg::PoseStamped rbt_pose;
         tf_->transform(rbt_pose_odom, rbt_pose, "map");
 
+
         // get goal pose (contains the "clicked" goal rotation and position)
         geometry_msgs::msg::PoseStamped goal_pose = global_plan_.poses.back();
 
-        // get lookahead?
-        geometry_msgs::msg::PoseStamped lookahead_pose = goal_pose;
 
-        double linear_vel = 0 * (lookahead_pose.pose.position.x - rbt_pose.pose.position.x);
-        double angular_vel = 0 * ee4308::getYawFromQuaternion(goal_pose.pose.orientation);
+        // find distance to goal check if is close
+        const double d_goal = dist2D(goal_pose.pose.position, rbt_pose.pose.position);
+        if (d_goal < xy_goal_thres_)
+        {
+            RCLCPP_WARN_STREAM(node_->get_logger(), "Close to goal!");
+            return writeCmdVel(0, 0);
+        }
+
+
+        // get lookahead point
+        const size_t closest_idx = findClosestIdx(global_plan_, rbt_pose);
+
+        const double Ld = std::max(1e-6, desired_lookahead_dist_);
+
+        geometry_msgs::msg::PoseStamped lookahead_pose = findLookaheadPointFromClosest(global_plan_, closest_idx, Ld);
+
+        geometry_msgs::msg::PoseStamped lookahead_robot;
+        tf_->transform(lookahead_pose, lookahead_robot, "base_link");
+
+        // const double x_p = lookahead_robot.pose.position.x;
+        const double y_p = lookahead_robot.pose.position.y;
+
+        const double c = (2.0 * y_p) / (Ld * Ld);
+
+        double linear_vel = desired_linear_vel_;
+        double angular_vel = linear_vel * c;
+
+
+        // add constraints to velocity and angular
+        angular_vel = clampAbs(angular_vel, max_angular_vel_);
+        linear_vel = clamp(linear_vel, 0.0, max_linear_vel_);
+
 
         return writeCmdVel(linear_vel, angular_vel);
     }
