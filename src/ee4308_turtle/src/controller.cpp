@@ -118,9 +118,22 @@ namespace ee4308::turtle
         }
 
         // get rbt's pose in map frame (DO NOT DELETE --> need the next two lines for rbt_pose)
-        geometry_msgs::msg::PoseStamped rbt_pose;
-        tf_->transform(rbt_pose_odom, rbt_pose, "map");
+        if (rbt_pose_odom.header.frame_id.empty())
+        {
+            RCLCPP_ERROR_STREAM(node_->get_logger(), "rbt_pose_odom.header.frame_id is empty!");
+            return writeCmdVel(0.0, 0.0);
+        }
 
+        geometry_msgs::msg::PoseStamped rbt_pose;
+        try
+        {
+            tf_->transform(rbt_pose_odom, rbt_pose, "map");
+        }
+        catch (const tf2::TransformException &ex)
+        {
+            RCLCPP_ERROR_STREAM(node_->get_logger(), "TF(odom->map) failed: " << ex.what());
+            return writeCmdVel(0.0, 0.0);
+        }
 
         // get goal pose (contains the "clicked" goal rotation and position)
         geometry_msgs::msg::PoseStamped goal_pose = global_plan_.poses.back();
@@ -142,8 +155,40 @@ namespace ee4308::turtle
 
         geometry_msgs::msg::PoseStamped lookahead_pose = findLookaheadPointFromClosest(global_plan_, closest_idx, Ld);
 
+        if (!global_plan_.header.frame_id.empty())
+        {
+            lookahead_pose.header.frame_id = global_plan_.header.frame_id;
+            goal_pose.header.frame_id = global_plan_.header.frame_id;
+        }
+        else if (!global_plan_.poses.empty() && !global_plan_.poses.front().header.frame_id.empty())
+        {
+            lookahead_pose.header.frame_id = global_plan_.poses.front().header.frame_id;
+            goal_pose.header.frame_id = global_plan_.poses.front().header.frame_id;
+        }
+        else
+        {
+            // Path has no frame_id - this shouldn't happen but handle it
+            RCLCPP_WARN_STREAM(node_->get_logger(), 
+                "Global plan has no frame_id! Using 'map' as fallback.");
+            lookahead_pose.header.frame_id = "map";
+            goal_pose.header.frame_id = "map";
+        }
+
+        // Make TF lookup time consistent
+        lookahead_pose.header.stamp = rbt_pose.header.stamp;
+        goal_pose.header.stamp = rbt_pose.header.stamp; 
+
         geometry_msgs::msg::PoseStamped lookahead_robot;
-        tf_->transform(lookahead_pose, lookahead_robot, "base_link");
+        try
+        {
+            tf_->transform(lookahead_pose, lookahead_robot, "base_link");
+        }
+        catch (const tf2::TransformException &ex)
+        {
+            RCLCPP_ERROR_STREAM(node_->get_logger(),
+                "TF(" << lookahead_pose.header.frame_id << "->base_link) failed: " << ex.what());
+            return writeCmdVel(0.0, 0.0);
+        }
 
         // const double x_p = lookahead_robot.pose.position.x;
         const double y_p = lookahead_robot.pose.position.y;
